@@ -309,6 +309,55 @@ class TestPurposeTable(CustomTestCase):
         self.assertGreaterEqual(window(), 8 + 16)
         self.assertEqual(window() - window(cached_tokens=4), 4)
 
+    def test_a_decode_preallocation_is_a_running_request_plus_its_take(self):
+        """A decode node receives a prompt whole: it is priced as a running
+        request holding the tail it receives, plus the rows it takes."""
+        for page, window, ahead, shares, est, tail, take in itertools.product(
+            (1, 4, 64),
+            (None, 8, 128),
+            (0, 1, 2),
+            (True, False),
+            (0, 1, 15, 2048, 10**6),
+            (0, 3, 8, 130),
+            (0, 4, 1024),
+        ):
+            common = dict(
+                windows={"w": window},
+                page_size=page,
+                chunk_limit=None,
+                prefill_retire_lag=0,
+                eviction_interval=128,
+                decode_retire_lag=ahead,
+                held_window_tokens={"w": tail},
+                shares_prefixes=shares,
+            )
+            running = demand_inputs(DemandPurpose.RUNNING, 0, est, **common).demand()
+            taken = -(-tail // page) * page
+            prealloc = demand_inputs(
+                DemandPurpose.DECODE_PREALLOC,
+                0,
+                est,
+                extra_tokens=take,
+                host_hit_lengths={"w": taken},
+                **common,
+            ).demand()
+            self.assertEqual(prealloc.full_tokens, running.full_tokens + take)
+            self.assertEqual(
+                prealloc.window_tokens["w"],
+                running.window_tokens["w"] + taken,
+            )
+        # Its prompt is never placed in chunks on the decode node.
+        with self.assertRaises(ValueError):
+            demand_inputs(
+                DemandPurpose.DECODE_PREALLOC,
+                8,
+                4,
+                windows={},
+                page_size=4,
+                chunk_limit=None,
+                **RETIRE_AT_ONCE,
+            )
+
     def test_chunk_search_helpers(self):
         self.assertEqual(largest_fitting_chunk(lambda c: c <= 10, 16, 4), 8)
         self.assertEqual(largest_fitting_chunk(lambda c: False, 16, 4), 0)
@@ -404,7 +453,7 @@ class TestMemoryClip(_AdderCase):
                         eviction_interval=interval,
                     )
                     adder = self._adder(allocator)
-                    admitted_whole = adder.memory_budget._admits(
+                    admitted_whole = adder.memory_budget.admits(
                         adder.memory_budget.request_demand(
                             prompt,
                             0,
@@ -576,20 +625,31 @@ class TestHostHitChargedAlike(CustomTestCase):
         self.assertEqual(verdicts, {True, False})
 
 
+def _decode_queue(storage, *, tail_prealloc, **attrs):
+    """A decode queue over ``storage``'s pools without its transfer machinery,
+    which its pricing never reads."""
+    queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+    queue.token_to_kv_pool_allocator = storage.allocator
+    queue.req_to_token_pool = storage.requests
+    queue.max_total_num_tokens = 10**6
+    queue.request_retirer = MagicMock()
+    queue._uses_swa_tail_prealloc = lambda: tail_prealloc
+    queue.__dict__.update(attrs)
+    return queue
+
+
 class TestDecodeCeiling(CustomTestCase):
     def _queue(self, storage):
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue.token_to_kv_pool_allocator = storage.allocator
-        queue.req_to_token_pool = storage.requests
-        queue.num_reserved_decode_tokens = 0
-        queue.max_total_num_tokens = 10**6
-        queue._uses_swa_tail_prealloc = lambda: False
-        queue.scheduler = SimpleNamespace(
-            enable_hisparse=False,
-            output_streamer=MagicMock(),
+        return _decode_queue(
+            storage,
+            tail_prealloc=False,
+            tree_cache=_tree_cache(),
+            num_reserved_decode_tokens=0,
+            scheduler=SimpleNamespace(
+                enable_hisparse=False,
+                output_streamer=MagicMock(),
+            ),
         )
-        queue.request_retirer = MagicMock()
-        return queue
 
     def test_ceiling_prices_the_state_slots_a_request_takes(self):
         """BUG REGRESSION. The decode ceiling prices a fresh request's state slots,
@@ -604,23 +664,154 @@ class TestDecodeCeiling(CustomTestCase):
             (
                 tokens
                 for tokens in range(4, owner_pages * 4 + 4, 4)
-                if allocator.prealloc_ceiling_fits(KVDemand(tokens, {}, 0))
-                and not allocator.prealloc_ceiling_fits(KVDemand(tokens, {}, fresh))
+                if allocator.admits(KVDemand(tokens, {}, 0), empty_pool=True)
+                and not allocator.admits(KVDemand(tokens, {}, fresh), empty_pool=True)
             ),
             None,
         )
         self.assertIsNotNone(tight, "no length fits without its state but not with")
-        req = SimpleNamespace(
-            rid="tight",
-            origin_input_ids=[0] * tight,
-            output_ids=[],
-            return_logprob=False,
-        )
-        with patch("sglang.srt.disaggregation.decode.prepare_abort"):
-            self.assertTrue(queue._check_if_req_exceed_kv_capacity(req))
+        # Admission prices a rounding page past the prompt, as everywhere.
+        req = _req("tight", 0, max_new_tokens=0)
         req.origin_input_ids = [0] * (tight - 4)
         with patch("sglang.srt.disaggregation.decode.prepare_abort"):
+            self.assertTrue(queue._check_if_req_exceed_kv_capacity(req))
+        req.origin_input_ids = [0] * (tight - 8)
+        with patch("sglang.srt.disaggregation.decode.prepare_abort"):
             self.assertFalse(queue._check_if_req_exceed_kv_capacity(req))
+
+
+class TestDecodeAdmission(_AdderCase):
+    """A decode node commits what its requests may still decode as prefill
+    admission commits its running requests, and prices a request it receives
+    as one of them plus the rows it takes."""
+
+    def _queue(self, storage, *, running=(), ratio=0.5):
+        return _decode_queue(
+            storage,
+            tail_prealloc=True,
+            tree_cache=self.tree,
+            num_reserved_decode_tokens=512,
+            pp_size=1,
+            retracted_queue=[],
+            transfer_queue=SimpleNamespace(queue=SimpleNamespace(items=lambda: [])),
+            scheduler=SimpleNamespace(
+                running_batch=SimpleNamespace(reqs=list(running)),
+                last_batch=None,
+                waiting_queue=[],
+                new_token_ratio_tracker=SimpleNamespace(current=ratio),
+                enable_hisparse=False,
+                output_streamer=MagicMock(),
+            ),
+        )
+
+    def _decoded(self, rid, prompt, outputs, max_new_tokens, *, held=0):
+        """A request ``outputs`` tokens into its decode, holding ``held``
+        window rows past its cursor."""
+        req = _req(rid, prompt, max_new_tokens=max_new_tokens)
+        req.origin_input_ids = list(range(prompt))
+        req.output_ids = [1] * outputs
+        req.decode_batch_idx = outputs - 1
+        req.kv.kv_allocated_len = held
+        return req
+
+    def test_a_pass_holds_what_prefill_admission_holds(self):
+        """A pass seeds its budget with the running requests' decode as
+        prefill admission does, and asks it as memory changes under it."""
+        storage = _storage(windows=(8,), full_tokens=160, window_tokens=160)
+        allocator = storage.allocator
+        running = [
+            self._decoded("a", 20, 1, 300),
+            self._decoded("b", 9, 30, 64, held=12),
+            self._decoded("c", 3, 5, 6, held=7),
+        ]
+        running[1].sampling_params.ignore_eos = True
+        queue = self._queue(storage, running=running)
+        batch = MagicMock()
+        batch.reqs = running
+        adder = PrefillAdder(
+            page_size=4,
+            tree_cache=self.tree,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=batch,
+            new_token_ratio=0.5,
+            rem_input_tokens=10000,
+            rem_chunk_tokens=None,
+        )
+        budget = queue._admission_budget(count_retracted=True)
+        self.assertEqual(budget.total_offset, adder.memory_budget.total_offset)
+        self.assertEqual(budget.window_offsets, adder.memory_budget.window_offsets)
+
+        # One budget lives through the pass's takes: its answers follow them.
+        admission = queue._admission_demand(
+            self._decoded("new", 21, 1, 40), budget, state_slots=0
+        )
+        verdicts, held = set(), []
+        while True:
+            fits = budget.admits(admission)
+            fresh = queue._admission_budget(count_retracted=True)
+            self.assertEqual(fits, fresh.admits(admission))
+            verdicts.add(fits)
+            ids = allocator.alloc(4)
+            if ids is None:
+                break
+            held.append(ids)
+        self.assertEqual(verdicts, {True, False})
+
+    def test_resume_prices_what_a_pass_holds_for_it(self):
+        storage = _storage(windows=(8,), full_tokens=160, window_tokens=160)
+        retracted = self._decoded("r", 13, 9, 50)
+        queue = self._queue(storage, running=[self._decoded("a", 20, 2, 64)])
+        queue.retracted_queue = [retracted]
+        counted = queue._admission_budget(count_retracted=True)
+        uncounted = queue._admission_budget(count_retracted=False)
+        queue._admit_preallocation = MagicMock(return_value=False)
+        with patch(
+            "sglang.srt.disaggregation.decode.ensure_mamba_capacity",
+            return_value=True,
+        ):
+            self.assertEqual(queue.move_resumed([]), [])
+        admission = queue._admit_preallocation.call_args.args[1]
+        self.assertEqual(
+            admission.full_tokens, counted.total_offset - uncounted.total_offset
+        )
+        self.assertEqual(
+            dict(admission.window_tokens),
+            {
+                name: tokens - uncounted.window_offsets[name]
+                for name, tokens in counted.window_offsets.items()
+            },
+        )
+
+    def test_a_request_the_memory_clip_lets_through_is_never_refused(self):
+        """A request whose decode the arrival clip kept fits an empty pool at
+        its admission price, so it never waits forever at the queue head."""
+        storage = _storage(windows=(8,), full_tokens=96, window_tokens=96)
+        allocator = storage.allocator
+        queue = self._queue(storage)
+        clip_bound = 0
+        for prompt, max_new in itertools.product(
+            range(1, 400, 3), (1, 2, 9, 40, 10**4)
+        ):
+            clipped = allocator.max_new_tokens_for_memory(
+                input_tokens=prompt,
+                max_new_tokens=max_new,
+                token_capacity=0,
+                sliding_window_size=8,
+                chunk_size=16,
+                prefill_retire_lag=0,
+                eviction_interval=1,
+            )
+            if clipped is None:
+                continue
+            clip_bound += clipped < max_new
+            req = self._decoded("x", prompt, 1, clipped)
+            with patch("sglang.srt.disaggregation.decode.prepare_abort"):
+                self.assertFalse(
+                    queue._check_if_req_exceed_kv_capacity(req),
+                    f"prompt {prompt} max_new {clipped}",
+                )
+        # The sweep reaches the prompts the clip cuts the decode of.
+        self.assertGreater(clip_bound, 0)
 
 
 if __name__ == "__main__":

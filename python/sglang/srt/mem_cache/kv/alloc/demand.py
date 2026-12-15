@@ -434,7 +434,9 @@ class DemandPurpose(enum.Enum):
     ADMIT = "admit"
     # The rows a selected admission realizes before its host load-back.
     LOAD_BACK = "load_back"
-    # A decode node's preallocation of a transferred request.
+    # A decode node's preallocation of a transferred request: its prompt
+    # arrives whole, so it is priced as a running request plus the rows it
+    # receives (``extra_tokens`` and ``host_hit_lengths``).
     DECODE_PREALLOC = "decode_prealloc"
     # What a running request may still add as it decodes, which each
     # admission pass commits beside the requests it admits.
@@ -483,6 +485,7 @@ DEMAND_RULES: Mapping[DemandPurpose, DemandRule] = {
         estimates_decode=True,
         state_slots=StateSlots.PENDING,
         credits_evictable=True,
+        prefills=False,
     ),
     DemandPurpose.RUNNING: DemandRule(
         estimates_decode=True,
